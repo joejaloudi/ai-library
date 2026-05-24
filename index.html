@@ -1,0 +1,1857 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0f1117" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>AI Library — Prompts · Skills · Agents</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = {
+    darkMode: 'class',
+    theme: {
+      extend: {
+        colors: {
+          ink: { 950:'#0a0b10', 900:'#0f1117', 850:'#141621', 800:'#1a1d2b', 700:'#252938', 600:'#3a3f54', 500:'#6b7186', 400:'#9aa0b4' }
+        }
+      }
+    }
+  }
+</script>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  html, body, #root { height: 100%; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #2a2f40; border-radius: 8px; }
+  .light ::-webkit-scrollbar-thumb { background: #d1d5db; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, "Cascadia Mono", "Roboto Mono", monospace; }
+  textarea { resize: vertical; }
+  .slide-in { animation: slidein .18s ease-out; }
+  @keyframes slidein { from { transform: translateX(24px); opacity: 0 } to { transform: translateX(0); opacity: 1 } }
+  .slide-in-left { animation: slideinleft .2s ease-out; }
+  @keyframes slideinleft { from { transform: translateX(-100%); } to { transform: translateX(0); } }
+  .slide-up { animation: slideup .22s ease-out; }
+  @keyframes slideup { from { transform: translateY(100%); } to { transform: translateY(0); } }
+  .fade-in { animation: fadein .12s ease-out; }
+  @keyframes fadein { from { opacity: 0 } to { opacity: 1 } }
+  mark.hl { background: #facc15; color: #111; padding: 0 2px; border-radius: 2px; }
+  .light mark.hl { background: #fde68a; }
+  /* Safe area insets for iOS notch/home-indicator */
+  .safe-top    { padding-top:    env(safe-area-inset-top); }
+  .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+  /* Bigger tap targets on touch */
+  @media (hover: none) and (pointer: coarse) {
+    button, a, [role="button"] { min-height: 36px; }
+  }
+  /* Prevent iOS zoom on focus by ensuring inputs >=16px */
+  @media (max-width: 768px) {
+    input, select, textarea { font-size: 16px !important; }
+  }
+</style>
+</head>
+<body class="bg-ink-900 text-slate-200">
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useRef, useCallback } = React;
+
+/* ============================================================
+ *  STORAGE
+ * ============================================================ */
+const STORAGE_KEY = "ai_library_v1";
+const SETTINGS_KEY = "ai_library_settings_v1";
+const SYNC_KEY     = "ai_library_sync_v1";
+const GIST_FILENAME = "ai-library.json";
+
+const DEFAULT_FOLDERS = {
+  prompts: ["Writing","Coding","Research","Analysis","Summarization","Roleplay","Productivity","Templates","Misc"],
+  skills:  ["Writing","Coding","Research","Analysis","Reasoning","Formatting","Misc"],
+  agents:  ["Automation","Research","Coding","Writing","Productivity","Misc"],
+};
+
+function emptyDB() {
+  return { version: 1, prompts: [], skills: [], agents: [], folders: structuredClone(DEFAULT_FOLDERS) };
+}
+
+function loadDB() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return seedDB();
+    const db = JSON.parse(raw);
+    if (!db.version) db.version = 1;
+    db.prompts ||= []; db.skills ||= []; db.agents ||= [];
+    db.folders ||= structuredClone(DEFAULT_FOLDERS);
+    for (const k of ["prompts","skills","agents"]) db.folders[k] ||= DEFAULT_FOLDERS[k].slice();
+    return db;
+  } catch { return seedDB(); }
+}
+
+function saveDB(db) {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); }
+  catch (e) { console.error("save failed", e); }
+}
+
+function loadSettings() {
+  try { return { theme:"dark", view:"grid", platform:"all", sort:"created_desc", sidebar:true, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY)||"{}")) }; }
+  catch { return { theme:"dark", view:"grid", platform:"all", sort:"created_desc", sidebar:true }; }
+}
+function saveSettings(s) { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); }
+
+function uid() {
+  if (crypto?.randomUUID) return crypto.randomUUID();
+  return "id-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+/* ============================================================
+ *  CLOUD SYNC (GitHub Gist)
+ *
+ *  We keep a single private gist with one file (ai-library.json)
+ *  that mirrors the local DB. Sync uses item-level last-write-wins
+ *  via each item's updatedAt timestamp.
+ * ============================================================ */
+function loadSync() {
+  try { return JSON.parse(localStorage.getItem(SYNC_KEY) || "{}"); }
+  catch { return {}; }
+}
+function saveSync(s) { localStorage.setItem(SYNC_KEY, JSON.stringify(s)); }
+
+async function gistFetch(token, path, opts = {}) {
+  const res = await fetch("https://api.github.com" + path, {
+    ...opts,
+    headers: {
+      "Accept": "application/vnd.github+json",
+      "Authorization": `Bearer ${token}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+      ...(opts.body ? { "Content-Type": "application/json" } : {}),
+      ...(opts.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`GitHub ${res.status}: ${txt.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+async function gistCreate(token) {
+  return gistFetch(token, "/gists", {
+    method: "POST",
+    body: JSON.stringify({
+      description: "AI Library — Prompts, Skills & Agents (auto-managed)",
+      public: false,
+      files: { [GIST_FILENAME]: { content: JSON.stringify(emptyDB(), null, 2) } },
+    }),
+  });
+}
+
+async function gistRead(token, gistId) {
+  const g = await gistFetch(token, `/gists/${gistId}`);
+  const file = g.files?.[GIST_FILENAME];
+  if (!file) throw new Error(`Gist has no file named "${GIST_FILENAME}"`);
+  let content = file.content;
+  if (file.truncated && file.raw_url) {
+    const r = await fetch(file.raw_url);
+    content = await r.text();
+  }
+  return { db: JSON.parse(content), updatedAt: g.updated_at };
+}
+
+async function gistWrite(token, gistId, db) {
+  return gistFetch(token, `/gists/${gistId}`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      files: { [GIST_FILENAME]: { content: JSON.stringify(db, null, 2) } },
+    }),
+  });
+}
+
+/** Merge two DB snapshots, preferring whichever item has the newer updatedAt. */
+function mergeDBs(local, remote) {
+  const out = { version: Math.max(local.version || 1, remote.version || 1), folders: {}, prompts: [], skills: [], agents: [] };
+  for (const k of ["prompts","skills","agents"]) {
+    const byId = new Map();
+    for (const it of (local[k] || []))  byId.set(it.id, it);
+    for (const it of (remote[k] || [])) {
+      const existing = byId.get(it.id);
+      if (!existing) byId.set(it.id, it);
+      else {
+        const a = new Date(existing.updatedAt || 0).getTime();
+        const b = new Date(it.updatedAt || 0).getTime();
+        byId.set(it.id, b > a ? it : existing);
+      }
+    }
+    out[k] = Array.from(byId.values()).sort((a,b) => (b.updatedAt||"").localeCompare(a.updatedAt||""));
+  }
+  // Folder lists: union, preserve order from local first then add new from remote
+  out.folders = { prompts:[], skills:[], agents:[] };
+  for (const k of ["prompts","skills","agents"]) {
+    const set = new Set();
+    for (const f of (local.folders?.[k] || [])) { if (!set.has(f)) { set.add(f); out.folders[k].push(f); } }
+    for (const f of (remote.folders?.[k] || [])) { if (!set.has(f)) { set.add(f); out.folders[k].push(f); } }
+    if (!out.folders[k].length) out.folders[k] = DEFAULT_FOLDERS[k].slice();
+  }
+  return out;
+}
+
+function dbSignature(db) {
+  // Stable size+id fingerprint used to detect "no change"
+  const parts = [];
+  for (const k of ["prompts","skills","agents"]) {
+    parts.push(k + ":" + (db[k]||[]).map(i => i.id + "@" + (i.updatedAt||"")).sort().join("|"));
+  }
+  return parts.join("//");
+}
+
+function seedDB() {
+  const now = new Date().toISOString();
+  const db = emptyDB();
+  db.prompts = [
+    { id:uid(), type:"prompt", title:"Explain like I'm a senior engineer", description:"Technical deep-dive prompt", body:"You are explaining a concept to a senior engineer with 10+ years of experience. Skip the basics. Focus on:\n- Trade-offs and design decisions\n- Common pitfalls and edge cases\n- How it compares to alternatives\n\nTopic: {{topic}}", folder:"Coding", tags:["technical","explainer","senior"], platform:"both", favorite:true, createdAt:now, updatedAt:now },
+    { id:uid(), type:"prompt", title:"Summarize meeting notes", description:"Convert raw notes to crisp summary", body:"Summarize the following meeting notes into:\n1. **Decisions made**\n2. **Action items** (with owner if mentioned)\n3. **Open questions**\n\nNotes:\n{{notes}}", folder:"Summarization", tags:["meetings","summary"], platform:"both", favorite:false, createdAt:now, updatedAt:now },
+    { id:uid(), type:"prompt", title:"Critique my writing", description:"Editorial feedback prompt", body:"Act as a sharp editor. Read the following and give me:\n- 3 things that work\n- 3 things to cut or tighten\n- 1 structural suggestion\n\nDo not rewrite — just critique.\n\nText:\n{{text}}", folder:"Writing", tags:["editing","feedback"], platform:"claude", favorite:true, createdAt:now, updatedAt:now },
+  ];
+  db.skills = [
+    { id:uid(), type:"skill", title:"Chain-of-thought reasoning", description:"Force step-by-step thinking", body:"Before giving your final answer, think step by step inside <thinking> tags. List assumptions, work through the logic, then commit to an answer.", folder:"Reasoning", tags:["chain-of-thought","reasoning"], platform:"both", favorite:true, createdAt:now, updatedAt:now },
+    { id:uid(), type:"skill", title:"Few-shot examples scaffold", description:"Template for in-context examples", body:"Here are examples of the format I want:\n\nExample 1:\nInput: ...\nOutput: ...\n\nExample 2:\nInput: ...\nOutput: ...\n\nNow do the same for:\nInput: {{input}}", folder:"Formatting", tags:["few-shot","examples"], platform:"both", favorite:false, createdAt:now, updatedAt:now },
+    { id:uid(), type:"skill", title:"Output as JSON only", description:"Strict structured output", body:"Respond with ONLY valid JSON matching this schema. No prose, no markdown fences, no commentary.\n\nSchema:\n```\n{ \"key\": \"value\" }\n```", folder:"Formatting", tags:["json","structured-output"], platform:"both", favorite:false, createdAt:now, updatedAt:now },
+  ];
+  db.agents = [
+    { id:uid(), type:"agent", title:"Research Analyst", description:"Multi-source research agent",
+      systemPrompt:"You are a meticulous research analyst. Your goal is to gather, verify, and synthesize information from multiple sources before answering. Always cite sources, distinguish primary from secondary, and flag uncertainty explicitly.",
+      toolDefinitions:`[\n  { "name": "web_search", "description": "Search the web", "input_schema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] } },\n  { "name": "fetch_url",  "description": "Fetch a URL's contents",  "input_schema": { "type": "object", "properties": { "url":   { "type": "string" } }, "required": ["url"] } }\n]`,
+      workflowSteps:[
+        { id:uid(), order:1, content:"Clarify the research question and define scope." },
+        { id:uid(), order:2, content:"Run 3–5 targeted searches; gather diverse sources." },
+        { id:uid(), order:3, content:"Cross-check claims across at least two sources." },
+        { id:uid(), order:4, content:"Synthesize findings with citations and a confidence rating." },
+      ],
+      folder:"Research", tags:["research","analysis"], platform:"claude", favorite:true, createdAt:now, updatedAt:now },
+  ];
+  saveDB(db);
+  return db;
+}
+
+/* ============================================================
+ *  HELPERS
+ * ============================================================ */
+const TYPE_META = {
+  prompt: { label:"Prompt", plural:"Prompts", key:"prompts", color:"bg-blue-500/15 text-blue-300 ring-blue-500/30", dot:"bg-blue-400", solid:"bg-blue-500" },
+  skill:  { label:"Skill",  plural:"Skills",  key:"skills",  color:"bg-purple-500/15 text-purple-300 ring-purple-500/30", dot:"bg-purple-400", solid:"bg-purple-500" },
+  agent:  { label:"Agent",  plural:"Agents",  key:"agents",  color:"bg-amber-500/15 text-amber-300 ring-amber-500/30", dot:"bg-amber-400", solid:"bg-amber-500" },
+};
+const PLATFORM_META = {
+  claude: { label:"Claude", color:"bg-orange-500/15 text-orange-300 ring-orange-500/30" },
+  gemini: { label:"Gemini", color:"bg-teal-500/15 text-teal-300 ring-teal-500/30" },
+  both:   { label:"Both",   color:"bg-slate-500/15 text-slate-300 ring-slate-500/30" },
+};
+
+function itemsOf(db, type) { return db[TYPE_META[type].key]; }
+function setItemsOf(db, type, items) { return { ...db, [TYPE_META[type].key]: items }; }
+
+function formatDate(iso) {
+  const d = new Date(iso);
+  const now = new Date();
+  const diff = (now - d) / 1000;
+  if (diff < 60) return "just now";
+  if (diff < 3600) return Math.floor(diff/60) + "m ago";
+  if (diff < 86400) return Math.floor(diff/3600) + "h ago";
+  if (diff < 86400*7) return Math.floor(diff/86400) + "d ago";
+  return d.toLocaleDateString();
+}
+
+function highlight(text, q) {
+  if (!q || !text) return text;
+  const parts = text.split(new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")})`, "gi"));
+  return parts.map((p,i) => p.toLowerCase() === q.toLowerCase() ? <mark key={i} className="hl">{p}</mark> : <React.Fragment key={i}>{p}</React.Fragment>);
+}
+
+function downloadBlob(content, filename, mime="application/json") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  setTimeout(()=>URL.revokeObjectURL(url), 1000);
+}
+
+/* ============================================================
+ *  ICONS  (inline SVG, no external deps)
+ * ============================================================ */
+const I = {
+  Search: (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>,
+  Plus:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M12 5v14M5 12h14"/></svg>,
+  Star:   (p) => <svg viewBox="0 0 24 24" fill={p.filled?"currentColor":"none"} stroke="currentColor" strokeWidth="2" {...p}><path d="M12 2l3 7 7 .8-5.3 4.7L18 22l-6-3.5L6 22l1.3-7.5L2 9.8 9 9z"/></svg>,
+  Copy:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>,
+  Check:  (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" {...p}><path d="M20 6 9 17l-5-5"/></svg>,
+  X:      (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M18 6 6 18M6 6l12 12"/></svg>,
+  Folder: (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>,
+  Chevron:(p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="m9 18 6-6-6-6"/></svg>,
+  Grid:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>,
+  List:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>,
+  Trash:  (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>,
+  Edit:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M12 20h9M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4z"/></svg>,
+  Sun:    (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>,
+  Moon:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>,
+  Menu:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M3 6h18M3 12h18M3 18h18"/></svg>,
+  Down:   (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="m6 9 6 6 6-6"/></svg>,
+  Up:     (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="m18 15-6-6-6 6"/></svg>,
+  Download:(p)=> <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>,
+  Upload: (p) => <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" {...p}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></svg>,
+};
+
+/* ============================================================
+ *  ROOT APP
+ * ============================================================ */
+function useIsMobile() {
+  const [mobile, setMobile] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches);
+  useEffect(() => {
+    const mql = window.matchMedia("(max-width: 767px)");
+    const h = (e) => setMobile(e.matches);
+    mql.addEventListener("change", h);
+    return () => mql.removeEventListener("change", h);
+  }, []);
+  return mobile;
+}
+
+function App() {
+  const [db, setDB] = useState(loadDB);
+  const [settings, setSettings] = useState(loadSettings);
+  const [syncCfg, setSyncCfg] = useState(loadSync);
+  const [syncStatus, setSyncStatus] = useState({ state: "idle", message: "" }); // idle | syncing | ok | error | unconfigured
+  const isMobile = useIsMobile();
+
+  // Active state
+  const [activeType, setActiveType] = useState("prompt");          // prompt | skill | agent
+  const [activeFolder, setActiveFolder] = useState("__all__");     // folder name | __all__ | __fav__
+  const [activeTags, setActiveTags] = useState([]);
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [openItem, setOpenItem] = useState(null);   // currently open in detail panel
+  const [addPickerOpen, setAddPickerOpen] = useState(false);
+  const [editorState, setEditorState] = useState(null); // { type, draft, isNew }
+  const [confirmDelete, setConfirmDelete] = useState(null);
+  const [importExportOpen, setImportExportOpen] = useState(false);
+  const [agentCopyTarget, setAgentCopyTarget] = useState(null);
+  const [folderMenuFor, setFolderMenuFor] = useState(null);
+  const [storageWarning, setStorageWarning] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [cloudSyncOpen, setCloudSyncOpen] = useState(false);
+
+  const searchRef = useRef(null);
+  const lastPushedSig = useRef(null);
+  const pushTimer = useRef(null);
+  const suppressPushOnce = useRef(false);
+
+  // Persistence
+  useEffect(() => { saveDB(db); checkStorage(); }, [db]);
+  useEffect(() => { saveSettings(settings); }, [settings]);
+  useEffect(() => { saveSync(syncCfg); }, [syncCfg]);
+
+  // Initial pull on load (if configured)
+  useEffect(() => {
+    if (syncCfg.token && syncCfg.gistId) {
+      setSyncStatus({ state:"syncing", message:"Pulling from cloud…" });
+      gistRead(syncCfg.token, syncCfg.gistId).then(({ db: remote }) => {
+        const merged = mergeDBs(db, remote);
+        const localSig = dbSignature(db);
+        const mergedSig = dbSignature(merged);
+        if (mergedSig !== localSig) {
+          suppressPushOnce.current = true;
+          setDB(merged);
+        }
+        lastPushedSig.current = dbSignature(merged);
+        setSyncStatus({ state:"ok", message:"Synced just now" });
+      }).catch(err => {
+        console.error(err);
+        setSyncStatus({ state:"error", message: err.message || "Sync failed" });
+      });
+    } else {
+      setSyncStatus({ state:"unconfigured", message:"Not synced" });
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // run once
+
+  // Debounced auto-push on changes
+  useEffect(() => {
+    if (!syncCfg.token || !syncCfg.gistId) return;
+    if (suppressPushOnce.current) { suppressPushOnce.current = false; return; }
+    const sig = dbSignature(db);
+    if (sig === lastPushedSig.current) return;
+    clearTimeout(pushTimer.current);
+    pushTimer.current = setTimeout(async () => {
+      try {
+        setSyncStatus({ state:"syncing", message:"Saving to cloud…" });
+        // Pull first to merge any remote changes from another device
+        const { db: remote } = await gistRead(syncCfg.token, syncCfg.gistId);
+        const merged = mergeDBs(db, remote);
+        await gistWrite(syncCfg.token, syncCfg.gistId, merged);
+        lastPushedSig.current = dbSignature(merged);
+        // If merge changed anything locally, apply it
+        if (dbSignature(merged) !== dbSignature(db)) {
+          suppressPushOnce.current = true;
+          setDB(merged);
+        }
+        setSyncCfg(s => ({ ...s, lastSyncedAt: new Date().toISOString() }));
+        setSyncStatus({ state:"ok", message:"Synced just now" });
+      } catch (err) {
+        console.error(err);
+        setSyncStatus({ state:"error", message: err.message || "Sync failed" });
+      }
+    }, 2500);
+    return () => clearTimeout(pushTimer.current);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [db, syncCfg.token, syncCfg.gistId]);
+
+  async function manualPull() {
+    if (!syncCfg.token || !syncCfg.gistId) return;
+    try {
+      setSyncStatus({ state:"syncing", message:"Pulling…" });
+      const { db: remote } = await gistRead(syncCfg.token, syncCfg.gistId);
+      const merged = mergeDBs(db, remote);
+      suppressPushOnce.current = true;
+      setDB(merged);
+      lastPushedSig.current = dbSignature(merged);
+      setSyncStatus({ state:"ok", message:"Pulled from cloud" });
+    } catch (err) { setSyncStatus({ state:"error", message: err.message }); }
+  }
+  async function manualPush() {
+    if (!syncCfg.token || !syncCfg.gistId) return;
+    try {
+      setSyncStatus({ state:"syncing", message:"Pushing…" });
+      await gistWrite(syncCfg.token, syncCfg.gistId, db);
+      lastPushedSig.current = dbSignature(db);
+      setSyncCfg(s => ({ ...s, lastSyncedAt: new Date().toISOString() }));
+      setSyncStatus({ state:"ok", message:"Pushed to cloud" });
+    } catch (err) { setSyncStatus({ state:"error", message: err.message }); }
+  }
+
+  // Theme
+  useEffect(() => {
+    const el = document.documentElement;
+    if (settings.theme === "dark") { el.classList.remove("light"); document.body.className = "bg-ink-900 text-slate-200"; }
+    else { el.classList.add("light"); document.body.className = "bg-slate-50 text-slate-900"; }
+  }, [settings.theme]);
+
+  // Debounced search
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedQuery(query.trim()), 250);
+    return () => clearTimeout(id);
+  }, [query]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    function onKey(e) {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); searchRef.current?.focus(); searchRef.current?.select(); }
+      else if (mod && e.key.toLowerCase() === "n") { e.preventDefault(); setAddPickerOpen(true); }
+      else if (e.key === "Escape") { setOpenItem(null); setEditorState(null); setAddPickerOpen(false); setConfirmDelete(null); setAgentCopyTarget(null); setFolderMenuFor(null); setImportExportOpen(false); setMobileSearchOpen(false); setMobileDrawerOpen(false); }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // Close mobile drawer when changing section
+  function selectType(t) {
+    setActiveType(t); setActiveFolder("__all__"); setActiveTags([]);
+    if (isMobile) setMobileDrawerOpen(false);
+  }
+  function selectFolder(f) {
+    setActiveFolder(f);
+    if (isMobile) setMobileDrawerOpen(false);
+  }
+
+  function checkStorage() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY) || "";
+      const bytes = new Blob([raw]).size;
+      setStorageWarning(bytes > 4 * 1024 * 1024); // >4MB ~ getting close to 5MB cap
+    } catch {}
+  }
+
+  // ----------- mutations -----------
+  function upsertItem(type, item) {
+    const items = itemsOf(db, type).slice();
+    const idx = items.findIndex(i => i.id === item.id);
+    const now = new Date().toISOString();
+    if (idx >= 0) items[idx] = { ...item, updatedAt: now };
+    else items.unshift({ ...item, createdAt: now, updatedAt: now });
+    setDB(setItemsOf(db, type, items));
+  }
+  function deleteItem(type, id) {
+    const items = itemsOf(db, type).filter(i => i.id !== id);
+    setDB(setItemsOf(db, type, items));
+  }
+  function toggleFav(type, id) {
+    const items = itemsOf(db, type).map(i => i.id === id ? { ...i, favorite: !i.favorite } : i);
+    setDB(setItemsOf(db, type, items));
+  }
+  function addFolder(type, name) {
+    name = name.trim(); if (!name) return;
+    if (db.folders[TYPE_META[type].key].includes(name)) return;
+    setDB({ ...db, folders: { ...db.folders, [TYPE_META[type].key]: [...db.folders[TYPE_META[type].key], name] } });
+  }
+  function renameFolder(type, oldName, newName) {
+    newName = newName.trim(); if (!newName || newName === oldName) return;
+    const folders = db.folders[TYPE_META[type].key].map(f => f === oldName ? newName : f);
+    const items = itemsOf(db, type).map(i => i.folder === oldName ? { ...i, folder: newName } : i);
+    setDB({ ...setItemsOf(db, type, items), folders: { ...db.folders, [TYPE_META[type].key]: folders } });
+    if (activeFolder === oldName) setActiveFolder(newName);
+  }
+  function deleteFolder(type, name) {
+    if (name === "Misc") return alert("Cannot delete the Misc folder.");
+    const used = itemsOf(db, type).filter(i => i.folder === name).length;
+    if (used > 0 && !confirm(`Move ${used} item(s) from "${name}" to Misc and delete folder?`)) return;
+    const folders = db.folders[TYPE_META[type].key].filter(f => f !== name);
+    if (!folders.includes("Misc")) folders.push("Misc");
+    const items = itemsOf(db, type).map(i => i.folder === name ? { ...i, folder: "Misc" } : i);
+    setDB({ ...setItemsOf(db, type, items), folders: { ...db.folders, [TYPE_META[type].key]: folders } });
+    if (activeFolder === name) setActiveFolder("__all__");
+  }
+
+  // ----------- derived -----------
+  const allTagsForType = useMemo(() => {
+    const s = new Set();
+    itemsOf(db, activeType).forEach(i => i.tags?.forEach(t => s.add(t)));
+    return Array.from(s).sort();
+  }, [db, activeType]);
+
+  const filteredItems = useMemo(() => {
+    let list = itemsOf(db, activeType);
+    if (activeFolder === "__fav__") list = list.filter(i => i.favorite);
+    else if (activeFolder !== "__all__") list = list.filter(i => i.folder === activeFolder);
+    if (settings.platform !== "all") list = list.filter(i => i.platform === settings.platform || i.platform === "both" || settings.platform === "both");
+    if (activeTags.length) list = list.filter(i => activeTags.every(t => i.tags?.includes(t)));
+    if (debouncedQuery) list = list.filter(i => matchesItem(i, debouncedQuery));
+    const sorters = {
+      created_desc: (a,b) => b.createdAt.localeCompare(a.createdAt),
+      updated_desc: (a,b) => b.updatedAt.localeCompare(a.updatedAt),
+      title_asc:    (a,b) => a.title.localeCompare(b.title),
+      platform:     (a,b) => a.platform.localeCompare(b.platform) || a.title.localeCompare(b.title),
+    };
+    return list.slice().sort(sorters[settings.sort]);
+  }, [db, activeType, activeFolder, activeTags, debouncedQuery, settings.platform, settings.sort]);
+
+  // global search across all types
+  const globalResults = useMemo(() => {
+    if (!debouncedQuery) return null;
+    const out = { prompt:[], skill:[], agent:[] };
+    for (const t of ["prompt","skill","agent"]) {
+      out[t] = itemsOf(db, t).filter(i => matchesItem(i, debouncedQuery));
+    }
+    return out;
+  }, [db, debouncedQuery]);
+
+  const showSidebar = isMobile ? false : settings.sidebar;
+
+  return (
+    <div className="h-full flex flex-col">
+      <TopBar
+        settings={settings} setSettings={setSettings}
+        query={query} setQuery={setQuery} searchRef={searchRef}
+        onAdd={() => setAddPickerOpen(true)}
+        onImportExport={() => setImportExportOpen(true)}
+        onToggleSidebar={() => isMobile ? setMobileDrawerOpen(true) : setSettings(s => ({...s, sidebar: !s.sidebar}))}
+        isMobile={isMobile}
+        mobileSearchOpen={mobileSearchOpen}
+        setMobileSearchOpen={setMobileSearchOpen}
+        syncStatus={syncStatus}
+        onOpenSync={() => setCloudSyncOpen(true)}
+      />
+      {storageWarning && (
+        <div className="px-4 py-2 text-sm bg-amber-500/15 text-amber-300 border-b border-amber-500/30">
+          ⚠ localStorage is above 80% of typical browser quota. Consider exporting your library.
+          <button className="ml-2 underline" onClick={() => setImportExportOpen(true)}>Export now</button>
+        </div>
+      )}
+
+      <div className="flex-1 flex min-h-0">
+        {showSidebar && (
+          <Sidebar
+            db={db}
+            activeType={activeType} setActiveType={selectType}
+            activeFolder={activeFolder} setActiveFolder={selectFolder}
+            onAddFolder={addFolder}
+            folderMenuFor={folderMenuFor} setFolderMenuFor={setFolderMenuFor}
+            onRenameFolder={renameFolder}
+            onDeleteFolder={deleteFolder}
+          />
+        )}
+
+        {isMobile && mobileDrawerOpen && (
+          <>
+            <div className="fixed inset-0 bg-black/60 z-40 fade-in" onClick={() => setMobileDrawerOpen(false)} />
+            <div className="fixed left-0 top-0 bottom-0 w-72 max-w-[85vw] z-50 slide-in-left safe-top safe-bottom shadow-2xl">
+              <Sidebar
+                db={db}
+                activeType={activeType} setActiveType={selectType}
+                activeFolder={activeFolder} setActiveFolder={selectFolder}
+                onAddFolder={addFolder}
+                folderMenuFor={folderMenuFor} setFolderMenuFor={setFolderMenuFor}
+                onRenameFolder={renameFolder}
+                onDeleteFolder={deleteFolder}
+                fullHeight
+              />
+            </div>
+          </>
+        )}
+
+        <main className="flex-1 min-w-0 overflow-y-auto">
+          <div className="p-4 md:p-6 max-w-[1600px] mx-auto pb-24 md:pb-6">
+            {debouncedQuery ? (
+              <GlobalSearchResults
+                query={debouncedQuery}
+                results={globalResults}
+                onOpen={(it) => setOpenItem(it)}
+                onCopy={(it) => handleCopy(it)}
+                onFav={(it) => toggleFav(it.type, it.id)}
+                clearQuery={() => setQuery("")}
+              />
+            ) : (
+              <>
+                <Header
+                  activeType={activeType}
+                  activeFolder={activeFolder}
+                  count={filteredItems.length}
+                  settings={settings} setSettings={setSettings}
+                />
+                <TagFilter
+                  allTags={allTagsForType}
+                  activeTags={activeTags}
+                  setActiveTags={setActiveTags}
+                />
+                {filteredItems.length === 0 ? (
+                  <EmptyState
+                    type={activeType}
+                    folder={activeFolder}
+                    onAdd={() => setEditorState({ type: activeType, draft: blankDraft(activeType, activeFolder === "__all__" || activeFolder === "__fav__" ? db.folders[TYPE_META[activeType].key][0] : activeFolder), isNew: true })}
+                  />
+                ) : settings.view === "grid" ? (
+                  <CardGrid items={filteredItems}
+                    onOpen={(it) => setOpenItem(it)}
+                    onCopy={(it) => handleCopy(it)}
+                    onFav={(it) => toggleFav(it.type, it.id)} />
+                ) : (
+                  <CardList items={filteredItems}
+                    onOpen={(it) => setOpenItem(it)}
+                    onCopy={(it) => handleCopy(it)}
+                    onFav={(it) => toggleFav(it.type, it.id)} />
+                )}
+              </>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Detail panel */}
+      {openItem && (
+        <DetailPanel
+          item={openItem}
+          onClose={() => setOpenItem(null)}
+          onEdit={() => { setEditorState({ type: openItem.type, draft: structuredClone(openItem), isNew: false }); setOpenItem(null); }}
+          onCopy={() => handleCopy(openItem)}
+          onDelete={() => setConfirmDelete(openItem)}
+          onFav={() => { toggleFav(openItem.type, openItem.id); setOpenItem({ ...openItem, favorite: !openItem.favorite }); }}
+        />
+      )}
+
+      {/* Add type picker */}
+      {addPickerOpen && (
+        <Modal onClose={() => setAddPickerOpen(false)} title="Add New" width="max-w-md">
+          <div className="grid grid-cols-1 gap-3">
+            {["prompt","skill","agent"].map(t => (
+              <button key={t}
+                onClick={() => {
+                  setAddPickerOpen(false);
+                  const folder = (activeType===t && activeFolder!=="__all__" && activeFolder!=="__fav__") ? activeFolder : db.folders[TYPE_META[t].key][0];
+                  setEditorState({ type: t, draft: blankDraft(t, folder), isNew: true });
+                }}
+                className="text-left p-4 rounded-xl border border-ink-700 hover:border-ink-500 hover:bg-ink-800/60 transition-colors group light:border-slate-200 light:hover:bg-slate-100">
+                <div className="flex items-center gap-3">
+                  <span className={`inline-block w-2.5 h-2.5 rounded-full ${TYPE_META[t].dot}`} />
+                  <div className="font-medium">{TYPE_META[t].label}</div>
+                </div>
+                <div className="text-sm text-ink-400 mt-1 ml-5">
+                  {t==="prompt" && "A standalone, ready-to-use input for an AI model."}
+                  {t==="skill"  && "A reusable instruction fragment or technique."}
+                  {t==="agent"  && "A full agent: system prompt, tools, and workflow."}
+                </div>
+              </button>
+            ))}
+          </div>
+        </Modal>
+      )}
+
+      {/* Editor */}
+      {editorState && (
+        <Editor
+          state={editorState}
+          folders={db.folders[TYPE_META[editorState.type].key]}
+          allTags={Array.from(new Set(itemsOf(db, editorState.type).flatMap(i => i.tags || [])))}
+          onCancel={() => setEditorState(null)}
+          onSave={(draft) => { upsertItem(editorState.type, draft); setEditorState(null); }}
+        />
+      )}
+
+      {/* Delete confirm */}
+      {confirmDelete && (
+        <Modal onClose={() => setConfirmDelete(null)} title={`Delete ${TYPE_META[confirmDelete.type].label}?`} width="max-w-md">
+          <p className="text-ink-400">This will permanently delete <span className="text-slate-200 font-medium">"{confirmDelete.title}"</span>. This cannot be undone.</p>
+          <div className="flex justify-end gap-2 mt-6">
+            <button className="px-3 py-1.5 rounded-lg hover:bg-ink-800" onClick={() => setConfirmDelete(null)}>Cancel</button>
+            <button className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white" onClick={() => { deleteItem(confirmDelete.type, confirmDelete.id); setConfirmDelete(null); }}>Delete</button>
+          </div>
+        </Modal>
+      )}
+
+      {/* Import / Export */}
+      {importExportOpen && (
+        <ImportExportPanel db={db} setDB={setDB} onClose={() => setImportExportOpen(false)} />
+      )}
+
+      {/* Agent copy picker (set via handleCopy) */}
+      {agentCopyTarget && (
+        <AgentCopyPicker item={agentCopyTarget} onClose={() => setAgentCopyTarget(null)} />
+      )}
+
+      {/* Floating Action Button on mobile */}
+      <MobileFAB onClick={() => setAddPickerOpen(true)} />
+
+      {/* Cloud Sync settings */}
+      {cloudSyncOpen && (
+        <CloudSyncPanel
+          syncCfg={syncCfg} setSyncCfg={setSyncCfg}
+          syncStatus={syncStatus} setSyncStatus={setSyncStatus}
+          onPull={manualPull} onPush={manualPush}
+          onClose={() => setCloudSyncOpen(false)}
+        />
+      )}
+    </div>
+  );
+
+  function handleCopy(item) {
+    if (item.type === "agent") { setAgentCopyTarget(item); return; }
+    const text = item.body || "";
+    copyToClipboard(text);
+  }
+}
+
+/* ============================================================
+ *  SEARCH MATCHING
+ * ============================================================ */
+function matchesItem(item, q) {
+  const ql = q.toLowerCase();
+  const hay = [
+    item.title, item.description, item.body, item.systemPrompt, item.toolDefinitions,
+    item.folder, (item.tags || []).join(" "),
+    ...(item.workflowSteps || []).map(s => s.content),
+  ].filter(Boolean).join(" \n ").toLowerCase();
+  return hay.includes(ql);
+}
+
+/* ============================================================
+ *  DRAFTS
+ * ============================================================ */
+function blankDraft(type, folder) {
+  const base = { id: uid(), type, title:"", description:"", folder, tags:[], platform:"both", favorite:false };
+  if (type === "agent") return { ...base, systemPrompt:"", toolDefinitions:"", workflowSteps:[] };
+  return { ...base, body:"" };
+}
+
+/* ============================================================
+ *  TOP BAR
+ * ============================================================ */
+function SyncChip({ status, onClick, compact }) {
+  const map = {
+    idle:         { color:"bg-slate-500/15 text-slate-300 ring-slate-500/30", dot:"bg-slate-400", label:"Idle" },
+    unconfigured: { color:"bg-slate-500/15 text-slate-400 ring-slate-500/30", dot:"bg-slate-500", label:"Local only" },
+    syncing:      { color:"bg-blue-500/15 text-blue-300 ring-blue-500/30",    dot:"bg-blue-400 animate-pulse", label:"Syncing…" },
+    ok:           { color:"bg-emerald-500/15 text-emerald-300 ring-emerald-500/30", dot:"bg-emerald-400", label:"Synced" },
+    error:        { color:"bg-red-500/15 text-red-300 ring-red-500/30",       dot:"bg-red-400", label:"Sync error" },
+  };
+  const s = map[status.state] || map.idle;
+  return (
+    <button onClick={onClick} title={status.message || s.label}
+      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-xs ring-1 ${s.color} hover:opacity-80`}>
+      <span className={`w-1.5 h-1.5 rounded-full ${s.dot}`} />
+      {!compact && <span>{s.label}</span>}
+    </button>
+  );
+}
+
+function TopBar({ settings, setSettings, query, setQuery, searchRef, onAdd, onImportExport, onToggleSidebar, isMobile, mobileSearchOpen, setMobileSearchOpen, syncStatus, onOpenSync }) {
+  // Mobile: full-width search overlay
+  if (isMobile && mobileSearchOpen) {
+    return (
+      <div className="border-b border-ink-800 light:border-slate-200 bg-ink-900 light:bg-white sticky top-0 z-30 safe-top">
+        <div className="px-3 py-2 flex items-center gap-2">
+          <button onClick={() => { setMobileSearchOpen(false); setQuery(""); }} className="p-2 rounded-lg hover:bg-ink-800 light:hover:bg-slate-100 text-ink-400">
+            <I.X className="w-5 h-5" />
+          </button>
+          <div className="flex-1 relative">
+            <I.Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-ink-500" />
+            <input
+              ref={searchRef}
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search everything…"
+              className="w-full bg-ink-850 light:bg-slate-100 border border-ink-700 light:border-slate-200 rounded-lg pl-9 pr-3 py-2 placeholder-ink-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="border-b border-ink-800 light:border-slate-200 bg-ink-900/80 light:bg-white/80 backdrop-blur sticky top-0 z-30 safe-top">
+      <div className="px-3 md:px-4 py-2.5 flex items-center gap-2 md:gap-3">
+        <button onClick={onToggleSidebar} className="p-2 md:p-1.5 rounded-lg hover:bg-ink-800 light:hover:bg-slate-100 text-ink-400" title="Toggle sidebar">
+          <I.Menu className="w-5 h-5" />
+        </button>
+        <div className="flex items-center gap-2">
+          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-500 via-purple-500 to-amber-500 grid place-items-center text-white font-bold text-sm">AI</div>
+          <div className="font-semibold tracking-tight hidden sm:block">Library</div>
+        </div>
+
+        {!isMobile && (
+          <div className="flex-1 max-w-2xl mx-auto relative">
+            <I.Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-ink-500" />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search everything…  (⌘K)"
+              className="w-full bg-ink-850 light:bg-slate-100 border border-ink-700 light:border-slate-200 rounded-lg pl-9 pr-9 py-2 text-sm placeholder-ink-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500/50" />
+            {query && (
+              <button onClick={() => setQuery("")} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-ink-700 light:hover:bg-slate-200 text-ink-400">
+                <I.X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {isMobile && <div className="flex-1" />}
+
+        {isMobile && (
+          <button onClick={() => setMobileSearchOpen(true)} className="p-2 rounded-lg hover:bg-ink-800 light:hover:bg-slate-100 text-ink-400" title="Search">
+            <I.Search className="w-5 h-5" />
+          </button>
+        )}
+
+        {!isMobile && (
+          <button onClick={onAdd} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium">
+            <I.Plus className="w-4 h-4" /> New
+          </button>
+        )}
+        <SyncChip status={syncStatus} onClick={onOpenSync} compact={isMobile} />
+        <button onClick={onImportExport} title="Import / Export" className="p-2 md:p-1.5 rounded-lg hover:bg-ink-800 light:hover:bg-slate-100 text-ink-400">
+          <I.Download className="w-5 h-5" />
+        </button>
+        <button onClick={() => setSettings(s => ({ ...s, theme: s.theme === "dark" ? "light" : "dark" }))}
+          className="p-2 md:p-1.5 rounded-lg hover:bg-ink-800 light:hover:bg-slate-100 text-ink-400" title="Toggle theme">
+          {settings.theme === "dark" ? <I.Sun className="w-5 h-5" /> : <I.Moon className="w-5 h-5" />}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MobileFAB({ onClick }) {
+  return (
+    <button onClick={onClick}
+      className="md:hidden fixed right-4 bottom-4 z-30 w-14 h-14 rounded-full bg-blue-600 hover:bg-blue-500 text-white shadow-xl grid place-items-center safe-bottom"
+      title="Add new" style={{ bottom: `calc(1rem + env(safe-area-inset-bottom))` }}>
+      <I.Plus className="w-6 h-6" />
+    </button>
+  );
+}
+
+/* ============================================================
+ *  SIDEBAR
+ * ============================================================ */
+function Sidebar({ db, activeType, setActiveType, activeFolder, setActiveFolder, onAddFolder, folderMenuFor, setFolderMenuFor, onRenameFolder, onDeleteFolder, fullHeight }) {
+  const [openSections, setOpenSections] = useState({ prompt:true, skill:true, agent:true });
+  const [addingTo, setAddingTo] = useState(null);
+  const [renamingFolder, setRenamingFolder] = useState(null); // {type, name}
+  const [renameValue, setRenameValue] = useState("");
+
+  return (
+    <aside className={`${fullHeight ? "h-full w-full" : "w-64 shrink-0"} border-r border-ink-800 light:border-slate-200 bg-ink-900 light:bg-white overflow-y-auto`}>
+      <div className="p-3 space-y-2">
+        {["prompt","skill","agent"].map(t => {
+          const meta = TYPE_META[t];
+          const items = itemsOf(db, t);
+          const folders = db.folders[meta.key];
+          const isOpen = openSections[t];
+          const isActiveSection = activeType === t;
+          return (
+            <div key={t}>
+              <button
+                onClick={() => { setActiveType(t); setOpenSections(o => ({ ...o, [t]: true })); }}
+                className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${isActiveSection ? "bg-ink-800 light:bg-slate-100" : "hover:bg-ink-850 light:hover:bg-slate-50"}`}>
+                <span onClick={(e) => { e.stopPropagation(); setOpenSections(o => ({ ...o, [t]: !o[t] })); }}
+                  className="text-ink-500 cursor-pointer">
+                  {isOpen ? <I.Down className="w-3.5 h-3.5" /> : <I.Chevron className="w-3.5 h-3.5" />}
+                </span>
+                <span className={`w-2 h-2 rounded-full ${meta.dot}`} />
+                <span className="font-medium text-sm flex-1">{meta.plural}</span>
+                <span className="text-xs text-ink-500">{items.length}</span>
+              </button>
+
+              {isOpen && isActiveSection && (
+                <div className="mt-1 ml-3 pl-3 border-l border-ink-800 light:border-slate-200 space-y-0.5">
+                  <FolderRow active={activeFolder === "__all__"} onClick={() => setActiveFolder("__all__")} label="All" count={items.length} />
+                  <FolderRow active={activeFolder === "__fav__"} onClick={() => setActiveFolder("__fav__")} label="★ Favorites" count={items.filter(i=>i.favorite).length} />
+                  {folders.map(f => {
+                    const cnt = items.filter(i => i.folder === f).length;
+                    const isRenaming = renamingFolder && renamingFolder.type === t && renamingFolder.name === f;
+                    if (isRenaming) {
+                      return (
+                        <div key={f} className="px-2 py-1">
+                          <input autoFocus value={renameValue} onChange={(e) => setRenameValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") { onRenameFolder(t, f, renameValue); setRenamingFolder(null); }
+                              else if (e.key === "Escape") setRenamingFolder(null);
+                            }}
+                            onBlur={() => { onRenameFolder(t, f, renameValue); setRenamingFolder(null); }}
+                            className="w-full bg-ink-800 light:bg-slate-100 border border-blue-500/50 rounded px-1.5 py-0.5 text-sm" />
+                        </div>
+                      );
+                    }
+                    return (
+                      <div key={f} className="group relative">
+                        <FolderRow active={activeFolder === f} onClick={() => setActiveFolder(f)} label={f} count={cnt} />
+                        <button onClick={(e) => { e.stopPropagation(); setFolderMenuFor(folderMenuFor && folderMenuFor.type===t && folderMenuFor.name===f ? null : {type:t,name:f}); }}
+                          className="opacity-0 group-hover:opacity-100 absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded hover:bg-ink-700 light:hover:bg-slate-200 text-ink-400 text-xs">⋯</button>
+                        {folderMenuFor && folderMenuFor.type===t && folderMenuFor.name===f && (
+                          <div className="absolute right-0 top-full mt-1 z-40 bg-ink-800 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg shadow-lg py-1 w-40 text-sm">
+                            <button className="w-full text-left px-3 py-1.5 hover:bg-ink-700 light:hover:bg-slate-100"
+                              onClick={() => { setRenamingFolder({type:t,name:f}); setRenameValue(f); setFolderMenuFor(null); }}>Rename</button>
+                            <button className="w-full text-left px-3 py-1.5 hover:bg-ink-700 light:hover:bg-slate-100 text-red-400"
+                              onClick={() => { onDeleteFolder(t, f); setFolderMenuFor(null); }}>Delete</button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {addingTo === t ? (
+                    <div className="px-2 py-1">
+                      <input autoFocus
+                        placeholder="Folder name"
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") { onAddFolder(t, e.target.value); setAddingTo(null); }
+                          else if (e.key === "Escape") setAddingTo(null);
+                        }}
+                        onBlur={(e) => { if (e.target.value.trim()) onAddFolder(t, e.target.value); setAddingTo(null); }}
+                        className="w-full bg-ink-800 light:bg-slate-100 border border-blue-500/50 rounded px-1.5 py-0.5 text-sm" />
+                    </div>
+                  ) : (
+                    <button onClick={() => setAddingTo(t)} className="w-full flex items-center gap-1.5 px-2 py-1 rounded text-xs text-ink-500 hover:text-ink-300 hover:bg-ink-850 light:hover:bg-slate-50">
+                      <I.Plus className="w-3 h-3" /> New folder
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </aside>
+  );
+}
+
+function FolderRow({ active, onClick, label, count }) {
+  return (
+    <button onClick={onClick}
+      className={`w-full flex items-center gap-2 px-2 py-1 rounded text-sm text-left ${active ? "bg-blue-500/15 text-blue-300" : "hover:bg-ink-850 light:hover:bg-slate-50 text-ink-300 light:text-slate-700"}`}>
+      <I.Folder className="w-3.5 h-3.5 opacity-60" />
+      <span className="flex-1 truncate">{label}</span>
+      <span className="text-xs text-ink-500">{count}</span>
+    </button>
+  );
+}
+
+/* ============================================================
+ *  HEADER (current section)
+ * ============================================================ */
+function Header({ activeType, activeFolder, count, settings, setSettings }) {
+  const meta = TYPE_META[activeType];
+  const folderLabel = activeFolder === "__all__" ? `All ${meta.plural.toLowerCase()}` : activeFolder === "__fav__" ? "Favorites" : activeFolder;
+  return (
+    <div className="flex flex-col md:flex-row md:items-end md:justify-between mb-4 gap-3 md:gap-4 flex-wrap">
+      <div>
+        <div className="text-xs uppercase tracking-wider text-ink-500 flex items-center gap-2">
+          <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} /> {meta.plural}
+        </div>
+        <h1 className="text-xl md:text-2xl font-semibold tracking-tight">{folderLabel}</h1>
+        <div className="text-sm text-ink-400 mt-1">{count} {count === 1 ? "item" : "items"}</div>
+      </div>
+      <div className="flex items-center gap-2 flex-wrap">
+        <SegBtn options={[{v:"all",label:"All"},{v:"claude",label:"Claude"},{v:"gemini",label:"Gemini"}]}
+          value={settings.platform} onChange={(v) => setSettings(s => ({...s, platform: v}))} />
+        <select value={settings.sort} onChange={(e) => setSettings(s => ({...s, sort: e.target.value}))}
+          className="bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/50">
+          <option value="created_desc">Newest</option>
+          <option value="updated_desc">Recently updated</option>
+          <option value="title_asc">Title A–Z</option>
+          <option value="platform">Platform</option>
+        </select>
+        <div className="flex bg-ink-850 light:bg-slate-100 rounded-lg border border-ink-700 light:border-slate-200 overflow-hidden">
+          <button onClick={() => setSettings(s => ({...s, view:"grid"}))}
+            className={`p-2 md:p-1.5 ${settings.view==="grid" ? "bg-ink-700 light:bg-white text-white light:text-slate-900" : "text-ink-400"}`} title="Grid">
+            <I.Grid className="w-4 h-4" />
+          </button>
+          <button onClick={() => setSettings(s => ({...s, view:"list"}))}
+            className={`p-2 md:p-1.5 ${settings.view==="list" ? "bg-ink-700 light:bg-white text-white light:text-slate-900" : "text-ink-400"}`} title="List">
+            <I.List className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SegBtn({ options, value, onChange }) {
+  return (
+    <div className="flex bg-ink-850 light:bg-slate-100 rounded-lg border border-ink-700 light:border-slate-200 overflow-hidden text-sm">
+      {options.map(o => (
+        <button key={o.v} onClick={() => onChange(o.v)}
+          className={`px-3 py-1.5 ${value===o.v ? "bg-ink-700 text-white light:bg-white light:text-slate-900" : "text-ink-400 hover:text-ink-300"}`}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* ============================================================
+ *  TAG FILTER
+ * ============================================================ */
+function TagFilter({ allTags, activeTags, setActiveTags }) {
+  const [open, setOpen] = useState(false);
+  if (!allTags.length) return null;
+  return (
+    <div className="mb-5">
+      <button onClick={() => setOpen(o => !o)} className="text-xs uppercase tracking-wider text-ink-500 hover:text-ink-300 flex items-center gap-1">
+        Tags <I.Chevron className={`w-3 h-3 transition-transform ${open ? "rotate-90" : ""}`} />
+      </button>
+      {(open || activeTags.length > 0) && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {allTags.map(t => {
+            const active = activeTags.includes(t);
+            return (
+              <button key={t} onClick={() => setActiveTags(active ? activeTags.filter(x=>x!==t) : [...activeTags, t])}
+                className={`px-2 py-0.5 rounded-full text-xs ring-1 ${active ? "bg-blue-500/20 text-blue-300 ring-blue-500/40" : "bg-ink-850 light:bg-slate-100 text-ink-400 ring-ink-700 light:ring-slate-200 hover:text-ink-200"}`}>
+                #{t}
+              </button>
+            );
+          })}
+          {activeTags.length > 0 && (
+            <button onClick={() => setActiveTags([])} className="px-2 py-0.5 rounded-full text-xs text-ink-500 hover:text-ink-300">Clear</button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+ *  CARDS
+ * ============================================================ */
+function CardGrid({ items, onOpen, onCopy, onFav }) {
+  return (
+    <div className="grid gap-4 grid-cols-1 md:grid-cols-2 xl:grid-cols-3">
+      {items.map(it => <Card key={it.id} item={it} onOpen={onOpen} onCopy={onCopy} onFav={onFav} />)}
+    </div>
+  );
+}
+function CardList({ items, onOpen, onCopy, onFav }) {
+  return (
+    <div className="divide-y divide-ink-800 light:divide-slate-200 border border-ink-800 light:border-slate-200 rounded-xl overflow-hidden bg-ink-900/40 light:bg-white">
+      {items.map(it => (
+        <div key={it.id} className="p-3.5 flex items-center gap-3 hover:bg-ink-850 light:hover:bg-slate-50 cursor-pointer group" onClick={() => onOpen(it)}>
+          <span className={`w-2 h-2 rounded-full shrink-0 ${TYPE_META[it.type].dot}`} />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <h3 className="font-medium truncate">{it.title || <em className="text-ink-500">Untitled</em>}</h3>
+              {it.favorite && <span className="text-amber-400 text-sm">★</span>}
+            </div>
+            <div className="text-sm text-ink-400 truncate">{it.description || snippet(it)}</div>
+          </div>
+          <PlatformBadge platform={it.platform} />
+          <div className="text-xs text-ink-500 hidden md:block">{formatDate(it.updatedAt)}</div>
+          <CardActions item={it} onCopy={onCopy} onFav={onFav} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Card({ item, onOpen, onCopy, onFav }) {
+  const meta = TYPE_META[item.type];
+  return (
+    <div onClick={() => onOpen(item)} className="group relative cursor-pointer rounded-xl border border-ink-800 light:border-slate-200 bg-ink-900/60 light:bg-white hover:border-ink-600 light:hover:border-slate-300 transition-colors p-4 flex flex-col">
+      <div className="flex items-start justify-between gap-2 mb-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className={`text-[10px] px-1.5 py-0.5 rounded ring-1 ${meta.color} uppercase tracking-wide font-medium`}>{meta.label}</span>
+          <PlatformBadge platform={item.platform} small />
+        </div>
+        <CardActions item={item} onCopy={onCopy} onFav={onFav} />
+      </div>
+      <h3 className="font-semibold leading-snug truncate">{item.title || <em className="text-ink-500">Untitled</em>}</h3>
+      {item.description && <div className="text-sm text-ink-400 mt-1 line-clamp-2">{item.description}</div>}
+      <div className="text-xs text-ink-500 mt-2 line-clamp-3 mono whitespace-pre-wrap">{snippet(item)}</div>
+      <div className="mt-3 flex flex-wrap gap-1">
+        {(item.tags || []).slice(0,5).map(t => (
+          <span key={t} className="px-1.5 py-0.5 rounded text-[11px] bg-ink-800 light:bg-slate-100 text-ink-400">#{t}</span>
+        ))}
+        {(item.tags || []).length > 5 && <span className="px-1.5 py-0.5 rounded text-[11px] text-ink-500">+{item.tags.length-5}</span>}
+      </div>
+      <div className="mt-3 pt-2 border-t border-ink-800 light:border-slate-200 flex items-center justify-between text-xs text-ink-500">
+        <span className="flex items-center gap-1.5"><I.Folder className="w-3 h-3" />{item.folder}</span>
+        <span>{formatDate(item.updatedAt)}</span>
+      </div>
+    </div>
+  );
+}
+
+function snippet(item) {
+  if (item.type === "agent") return (item.systemPrompt || "").slice(0, 220);
+  return (item.body || "").slice(0, 220);
+}
+
+function CardActions({ item, onCopy, onFav }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+      <button onClick={(e) => { e.stopPropagation(); onFav(item); }}
+        className={`p-1.5 rounded hover:bg-ink-800 light:hover:bg-slate-100 ${item.favorite ? "text-amber-400" : "text-ink-500 hover:text-ink-300"}`}
+        title="Favorite">
+        <I.Star className="w-4 h-4" filled={item.favorite} />
+      </button>
+      <button onClick={(e) => { e.stopPropagation(); onCopy(item); if (item.type !== "agent") { setCopied(true); setTimeout(() => setCopied(false), 1800); } }}
+        className={`px-2 py-1 rounded text-xs inline-flex items-center gap-1 ${copied ? "bg-emerald-500/15 text-emerald-300" : "bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-ink-300"}`}
+        title="Copy">
+        {copied ? <><I.Check className="w-3.5 h-3.5" /> Copied</> : <><I.Copy className="w-3.5 h-3.5" /> Copy</>}
+      </button>
+    </div>
+  );
+}
+
+function PlatformBadge({ platform, small }) {
+  const m = PLATFORM_META[platform] || PLATFORM_META.both;
+  return <span className={`${small ? "text-[10px] px-1.5 py-0.5" : "text-xs px-2 py-0.5"} rounded ring-1 ${m.color} font-medium`}>{m.label}</span>;
+}
+
+/* ============================================================
+ *  EMPTY STATES
+ * ============================================================ */
+function EmptyState({ type, folder, onAdd }) {
+  const meta = TYPE_META[type];
+  return (
+    <div className="border-2 border-dashed border-ink-800 light:border-slate-200 rounded-2xl p-12 text-center fade-in">
+      <div className={`w-12 h-12 mx-auto rounded-2xl ${meta.solid}/20 grid place-items-center mb-4`}>
+        <div className={`w-6 h-6 rounded ${meta.solid}`} />
+      </div>
+      <h3 className="text-lg font-semibold">
+        {folder === "__fav__" ? "No favorites yet" : folder === "__all__" ? `No ${meta.plural.toLowerCase()} yet` : `No items in "${folder}"`}
+      </h3>
+      <p className="text-ink-400 mt-1 max-w-md mx-auto">
+        {type==="prompt" && "Prompts are standalone, ready-to-use inputs you'll paste into Claude or Gemini."}
+        {type==="skill"  && "Skills are reusable instruction fragments — techniques you compose into bigger prompts."}
+        {type==="agent"  && "Agents are full configurations: system prompt, tool definitions, and workflow."}
+      </p>
+      <button onClick={onAdd} className="mt-5 inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium">
+        <I.Plus className="w-4 h-4" /> Add your first {meta.label.toLowerCase()}
+      </button>
+    </div>
+  );
+}
+
+/* ============================================================
+ *  GLOBAL SEARCH RESULTS
+ * ============================================================ */
+function GlobalSearchResults({ query, results, onOpen, onCopy, onFav, clearQuery }) {
+  const total = results.prompt.length + results.skill.length + results.agent.length;
+  return (
+    <div>
+      <div className="mb-5 flex items-end justify-between">
+        <div>
+          <div className="text-xs uppercase tracking-wider text-ink-500">Search results</div>
+          <h1 className="text-2xl font-semibold tracking-tight">"{query}"</h1>
+          <div className="text-sm text-ink-400 mt-1">{total} {total === 1 ? "match" : "matches"}</div>
+        </div>
+        <button onClick={clearQuery} className="px-3 py-1.5 rounded-lg text-sm bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200">Clear</button>
+      </div>
+      {total === 0 ? (
+        <div className="border-2 border-dashed border-ink-800 light:border-slate-200 rounded-2xl p-12 text-center">
+          <div className="text-lg font-semibold">No matches for "{query}"</div>
+          <button onClick={clearQuery} className="mt-3 px-3 py-1.5 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">Clear search</button>
+        </div>
+      ) : (
+        <div className="space-y-8">
+          {["prompt","skill","agent"].map(t => {
+            const list = results[t]; if (!list.length) return null;
+            const meta = TYPE_META[t];
+            return (
+              <section key={t}>
+                <h2 className="text-sm font-semibold mb-3 flex items-center gap-2 text-ink-300">
+                  <span className={`w-2 h-2 rounded-full ${meta.dot}`} />
+                  {meta.plural} <span className="text-ink-500 font-normal">({list.length})</span>
+                </h2>
+                <div className="grid gap-3 grid-cols-1 md:grid-cols-2 xl:grid-cols-3">
+                  {list.map(it => <SearchCard key={it.id} item={it} query={query} onOpen={onOpen} onCopy={onCopy} onFav={onFav} />)}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SearchCard({ item, query, onOpen, onCopy, onFav }) {
+  const meta = TYPE_META[item.type];
+  return (
+    <div onClick={() => onOpen(item)} className="cursor-pointer rounded-xl border border-ink-800 light:border-slate-200 bg-ink-900/60 light:bg-white hover:border-ink-600 transition-colors p-4">
+      <div className="flex items-start justify-between gap-2 mb-2">
+        <div className="flex items-center gap-2">
+          <span className={`text-[10px] px-1.5 py-0.5 rounded ring-1 ${meta.color} uppercase tracking-wide font-medium`}>{meta.label}</span>
+          <PlatformBadge platform={item.platform} small />
+        </div>
+        <CardActions item={item} onCopy={onCopy} onFav={onFav} />
+      </div>
+      <h3 className="font-semibold leading-snug">{highlight(item.title || "Untitled", query)}</h3>
+      <div className="text-sm text-ink-400 mt-1 line-clamp-3">{highlight(snippet(item).replace(/\n/g," "), query)}</div>
+      <div className="mt-2 text-xs text-ink-500 flex items-center gap-3">
+        <span className="flex items-center gap-1"><I.Folder className="w-3 h-3" />{item.folder}</span>
+        {(item.tags||[]).slice(0,3).map(t => <span key={t}>#{highlight(t, query)}</span>)}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+ *  DETAIL PANEL
+ * ============================================================ */
+function DetailPanel({ item, onClose, onEdit, onCopy, onDelete, onFav }) {
+  const meta = TYPE_META[item.type];
+  return (
+    <>
+      <div className="fixed inset-0 bg-black/40 z-40 fade-in" onClick={onClose} />
+      <div className="fixed inset-0 md:left-auto md:right-0 md:top-0 md:bottom-0 w-full md:max-w-3xl bg-ink-900 light:bg-white md:border-l border-ink-800 light:border-slate-200 z-50 overflow-y-auto slide-in shadow-2xl safe-top safe-bottom">
+        <div className="sticky top-0 bg-ink-900/90 light:bg-white/90 backdrop-blur border-b border-ink-800 light:border-slate-200 px-6 py-3 flex items-center gap-2">
+          <span className={`text-[10px] px-1.5 py-0.5 rounded ring-1 ${meta.color} uppercase tracking-wide font-medium`}>{meta.label}</span>
+          <PlatformBadge platform={item.platform} small />
+          <div className="flex-1" />
+          <button onClick={onFav} className={`p-1.5 rounded hover:bg-ink-800 light:hover:bg-slate-100 ${item.favorite ? "text-amber-400" : "text-ink-500"}`} title="Favorite">
+            <I.Star className="w-4 h-4" filled={item.favorite} />
+          </button>
+          <button onClick={onCopy} className="px-3 py-1.5 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm inline-flex items-center gap-1.5">
+            <I.Copy className="w-3.5 h-3.5" /> Copy
+          </button>
+          <button onClick={onEdit} className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm inline-flex items-center gap-1.5">
+            <I.Edit className="w-3.5 h-3.5" /> Edit
+          </button>
+          <button onClick={onDelete} className="p-1.5 rounded hover:bg-red-500/15 text-red-400" title="Delete">
+            <I.Trash className="w-4 h-4" />
+          </button>
+          <button onClick={onClose} className="p-1.5 rounded hover:bg-ink-800 light:hover:bg-slate-100 text-ink-400" title="Close (Esc)">
+            <I.X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-6 space-y-5">
+          <div>
+            <h1 className="text-2xl font-semibold leading-tight">{item.title || <em className="text-ink-500">Untitled</em>}</h1>
+            {item.description && <p className="text-ink-400 mt-1">{item.description}</p>}
+            <div className="mt-3 flex flex-wrap gap-1.5 text-xs">
+              <span className="px-2 py-0.5 rounded bg-ink-800 light:bg-slate-100 text-ink-400 inline-flex items-center gap-1"><I.Folder className="w-3 h-3" />{item.folder}</span>
+              {(item.tags||[]).map(t => <span key={t} className="px-2 py-0.5 rounded bg-ink-800 light:bg-slate-100 text-ink-400">#{t}</span>)}
+            </div>
+            <div className="mt-2 text-xs text-ink-500">Created {formatDate(item.createdAt)} · Updated {formatDate(item.updatedAt)}</div>
+          </div>
+
+          {item.type !== "agent" && (
+            <Section title="Body" onCopy={() => copyToClipboard(item.body || "")}>
+              <pre className="whitespace-pre-wrap mono text-sm leading-relaxed">{item.body || <span className="text-ink-500">(empty)</span>}</pre>
+            </Section>
+          )}
+
+          {item.type === "agent" && (
+            <>
+              <Section title="System Prompt" onCopy={() => copyToClipboard(item.systemPrompt || "")}>
+                <pre className="whitespace-pre-wrap mono text-sm leading-relaxed">{item.systemPrompt || <span className="text-ink-500">(empty)</span>}</pre>
+              </Section>
+              {item.toolDefinitions && (
+                <Section title="Tool Definitions" onCopy={() => copyToClipboard(item.toolDefinitions || "")}>
+                  <pre className="whitespace-pre-wrap mono text-sm leading-relaxed">{item.toolDefinitions}</pre>
+                </Section>
+              )}
+              {item.workflowSteps && item.workflowSteps.length > 0 && (
+                <Section title="Workflow Steps" onCopy={() => copyToClipboard(item.workflowSteps.map((s,i) => `${i+1}. ${s.content}`).join("\n"))}>
+                  <ol className="space-y-2 list-decimal pl-5">
+                    {item.workflowSteps.map(s => <li key={s.id} className="text-sm leading-relaxed">{s.content}</li>)}
+                  </ol>
+                </Section>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function Section({ title, onCopy, children }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="rounded-xl border border-ink-800 light:border-slate-200 bg-ink-850/40 light:bg-slate-50">
+      <div className="px-4 py-2 flex items-center justify-between border-b border-ink-800 light:border-slate-200">
+        <div className="text-xs uppercase tracking-wider text-ink-400 font-medium">{title}</div>
+        <button onClick={() => { onCopy(); setCopied(true); setTimeout(() => setCopied(false), 1800); }}
+          className={`text-xs inline-flex items-center gap-1 px-2 py-1 rounded ${copied ? "bg-emerald-500/15 text-emerald-300" : "text-ink-400 hover:text-ink-200 hover:bg-ink-800 light:hover:bg-white"}`}>
+          {copied ? <><I.Check className="w-3 h-3" /> Copied</> : <><I.Copy className="w-3 h-3" /> Copy</>}
+        </button>
+      </div>
+      <div className="p-4">{children}</div>
+    </div>
+  );
+}
+
+/* ============================================================
+ *  EDITOR (Add / Edit)
+ * ============================================================ */
+function Editor({ state, folders, allTags, onCancel, onSave }) {
+  const [draft, setDraft] = useState(state.draft);
+  const meta = TYPE_META[state.type];
+
+  function setField(k, v) { setDraft(d => ({ ...d, [k]: v })); }
+
+  function save() {
+    if (!draft.title.trim()) { alert("Title is required."); return; }
+    if (state.type !== "agent" && !(draft.body || "").trim()) { alert("Body is required."); return; }
+    if (state.type === "agent" && !(draft.systemPrompt || "").trim()) { alert("System Prompt is required."); return; }
+    onSave({ ...draft, title: draft.title.trim() });
+  }
+
+  return (
+    <>
+      <div className="fixed inset-0 bg-black/40 z-40 fade-in" onClick={onCancel} />
+      <div className="fixed inset-0 md:left-auto md:right-0 md:top-0 md:bottom-0 w-full md:max-w-3xl bg-ink-900 light:bg-white md:border-l border-ink-800 light:border-slate-200 z-50 overflow-y-auto slide-in shadow-2xl safe-top safe-bottom">
+        <div className="sticky top-0 bg-ink-900/90 light:bg-white/90 backdrop-blur border-b border-ink-800 light:border-slate-200 px-6 py-3 flex items-center gap-3">
+          <span className={`text-[10px] px-1.5 py-0.5 rounded ring-1 ${meta.color} uppercase tracking-wide font-medium`}>{meta.label}</span>
+          <div className="font-medium">{state.isNew ? `New ${meta.label}` : `Edit ${meta.label}`}</div>
+          <div className="flex-1" />
+          <button onClick={onCancel} className="px-3 py-1.5 rounded-lg hover:bg-ink-800 light:hover:bg-slate-100 text-sm">Cancel</button>
+          <button onClick={save} className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium">Save</button>
+        </div>
+
+        <div className="p-6 space-y-4">
+          <Field label="Title *">
+            <input value={draft.title} onChange={(e) => setField("title", e.target.value)}
+              placeholder="e.g. Critique my writing"
+              className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500/50" />
+          </Field>
+          <Field label="Description">
+            <input value={draft.description || ""} onChange={(e) => setField("description", e.target.value)}
+              placeholder="Short summary (optional)"
+              className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500/50" />
+          </Field>
+
+          <div className="grid grid-cols-2 gap-4">
+            <Field label="Folder *">
+              <select value={draft.folder} onChange={(e) => setField("folder", e.target.value)}
+                className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/50">
+                {folders.map(f => <option key={f} value={f}>{f}</option>)}
+              </select>
+            </Field>
+            <Field label="Platform *">
+              <select value={draft.platform} onChange={(e) => setField("platform", e.target.value)}
+                className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500/50">
+                <option value="both">Both</option>
+                <option value="claude">Claude</option>
+                <option value="gemini">Gemini</option>
+              </select>
+            </Field>
+          </div>
+
+          <Field label="Tags">
+            <TagInput tags={draft.tags || []} setTags={(t) => setField("tags", t)} suggestions={allTags} />
+          </Field>
+
+          {state.type !== "agent" && (
+            <Field label="Body *">
+              <textarea value={draft.body || ""} onChange={(e) => setField("body", e.target.value)} rows={14}
+                placeholder="The full text. Markdown is supported."
+                className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500/50" />
+            </Field>
+          )}
+
+          {state.type === "agent" && (
+            <>
+              <Field label="System Prompt *">
+                <textarea value={draft.systemPrompt || ""} onChange={(e) => setField("systemPrompt", e.target.value)} rows={10}
+                  placeholder="Define the agent's role, goals, and constraints."
+                  className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/50" />
+              </Field>
+              <Field label="Tool Definitions" hint="JSON or YAML">
+                <textarea value={draft.toolDefinitions || ""} onChange={(e) => setField("toolDefinitions", e.target.value)} rows={10}
+                  placeholder='[{ "name": "search", "description": "...", "input_schema": { ... } }]'
+                  className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/50" />
+              </Field>
+              <Field label="Workflow Steps">
+                <WorkflowEditor steps={draft.workflowSteps || []} setSteps={(s) => setField("workflowSteps", s)} />
+              </Field>
+            </>
+          )}
+
+          <Field label="">
+            <label className="inline-flex items-center gap-2 text-sm text-ink-300 cursor-pointer">
+              <input type="checkbox" checked={!!draft.favorite} onChange={(e) => setField("favorite", e.target.checked)} className="accent-amber-500" />
+              Mark as favorite
+            </label>
+          </Field>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function Field({ label, hint, children }) {
+  return (
+    <div>
+      {label !== "" && (
+        <div className="text-xs uppercase tracking-wider text-ink-400 font-medium mb-1.5 flex items-center gap-2">
+          <span>{label}</span>{hint && <span className="text-ink-500 normal-case tracking-normal text-[11px]">{hint}</span>}
+        </div>
+      )}
+      {children}
+    </div>
+  );
+}
+
+function TagInput({ tags, setTags, suggestions }) {
+  const [val, setVal] = useState("");
+  const [focused, setFocused] = useState(false);
+  const filt = suggestions.filter(s => s.toLowerCase().includes(val.toLowerCase()) && !tags.includes(s)).slice(0,6);
+  function commit(t) {
+    t = t.trim().replace(/^#/, "");
+    if (!t) return;
+    if (!tags.includes(t)) setTags([...tags, t]);
+    setVal("");
+  }
+  return (
+    <div className="relative">
+      <div className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-2 py-1.5 flex flex-wrap gap-1.5 focus-within:ring-2 focus-within:ring-blue-500/50">
+        {tags.map(t => (
+          <span key={t} className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 text-xs inline-flex items-center gap-1">
+            #{t}
+            <button onClick={() => setTags(tags.filter(x => x !== t))} className="hover:text-white"><I.X className="w-3 h-3" /></button>
+          </span>
+        ))}
+        <input value={val} onChange={(e) => setVal(e.target.value)}
+          onFocus={() => setFocused(true)} onBlur={() => setTimeout(() => setFocused(false), 100)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === ",") { e.preventDefault(); commit(val); }
+            else if (e.key === "Backspace" && !val && tags.length) setTags(tags.slice(0, -1));
+          }}
+          placeholder={tags.length ? "" : "Add tags…"}
+          className="bg-transparent flex-1 min-w-[120px] outline-none px-1 py-0.5 text-sm" />
+      </div>
+      {focused && filt.length > 0 && (
+        <div className="absolute left-0 right-0 top-full mt-1 bg-ink-800 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg shadow-lg p-1 z-10 max-h-48 overflow-y-auto">
+          {filt.map(s => (
+            <button key={s} onMouseDown={(e) => { e.preventDefault(); commit(s); }}
+              className="block w-full text-left px-2 py-1 rounded text-sm hover:bg-ink-700 light:hover:bg-slate-100">
+              #{s}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WorkflowEditor({ steps, setSteps }) {
+  function add() { setSteps([...steps, { id: uid(), order: steps.length+1, content: "" }]); }
+  function update(id, content) { setSteps(steps.map(s => s.id === id ? { ...s, content } : s)); }
+  function remove(id) { setSteps(steps.filter(s => s.id !== id).map((s,i) => ({ ...s, order: i+1 }))); }
+  function move(id, dir) {
+    const idx = steps.findIndex(s => s.id === id);
+    const j = idx + dir;
+    if (j < 0 || j >= steps.length) return;
+    const next = steps.slice();
+    [next[idx], next[j]] = [next[j], next[idx]];
+    setSteps(next.map((s,i) => ({ ...s, order: i+1 })));
+  }
+  return (
+    <div className="space-y-2">
+      {steps.length === 0 && <div className="text-sm text-ink-500">No steps yet.</div>}
+      {steps.map((s, i) => (
+        <div key={s.id} className="flex gap-2 items-start">
+          <div className="w-6 pt-2 text-xs text-ink-500 text-right">{i+1}.</div>
+          <textarea value={s.content} onChange={(e) => update(s.id, e.target.value)} rows={2}
+            placeholder="Step description"
+            className="flex-1 bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/50" />
+          <div className="flex flex-col gap-1">
+            <button onClick={() => move(s.id, -1)} disabled={i === 0} className="p-1 rounded hover:bg-ink-800 light:hover:bg-slate-100 disabled:opacity-30"><I.Up className="w-4 h-4" /></button>
+            <button onClick={() => move(s.id, +1)} disabled={i === steps.length-1} className="p-1 rounded hover:bg-ink-800 light:hover:bg-slate-100 disabled:opacity-30"><I.Down className="w-4 h-4" /></button>
+            <button onClick={() => remove(s.id)} className="p-1 rounded hover:bg-red-500/15 text-red-400"><I.Trash className="w-4 h-4" /></button>
+          </div>
+        </div>
+      ))}
+      <button onClick={add} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">
+        <I.Plus className="w-4 h-4" /> Add step
+      </button>
+    </div>
+  );
+}
+
+/* ============================================================
+ *  MODAL
+ * ============================================================ */
+function Modal({ title, children, onClose, width="max-w-lg" }) {
+  return (
+    <>
+      <div className="fixed inset-0 bg-black/50 z-40 fade-in" onClick={onClose} />
+      <div className="fixed inset-0 z-50 grid place-items-center p-4 fade-in pointer-events-none">
+        <div className={`bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-2xl ${width} w-full shadow-2xl pointer-events-auto`}>
+          <div className="px-5 py-3.5 border-b border-ink-800 light:border-slate-200 flex items-center justify-between">
+            <div className="font-semibold">{title}</div>
+            <button onClick={onClose} className="p-1 rounded hover:bg-ink-800 light:hover:bg-slate-100 text-ink-400"><I.X className="w-4 h-4" /></button>
+          </div>
+          <div className="p-5">{children}</div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/* ============================================================
+ *  AGENT COPY PICKER
+ * ============================================================ */
+function AgentCopyPicker({ item, onClose }) {
+  const [copied, setCopied] = useState(null);
+  function copy(label, text) {
+    copyToClipboard(text);
+    setCopied(label);
+    setTimeout(() => onClose(), 800);
+  }
+  const fullMd = agentToMarkdown(item);
+  const opts = [
+    { label: "System Prompt only", text: item.systemPrompt || "", disabled: !item.systemPrompt },
+    { label: "Tool Definitions only", text: item.toolDefinitions || "", disabled: !item.toolDefinitions },
+    { label: "Workflow Steps only", text: (item.workflowSteps||[]).map((s,i)=>`${i+1}. ${s.content}`).join("\n"), disabled: !(item.workflowSteps||[]).length },
+    { label: "Full agent (Markdown)", text: fullMd, disabled: false },
+  ];
+  return (
+    <Modal title={`Copy "${item.title}"`} onClose={onClose} width="max-w-md">
+      <div className="space-y-2">
+        {opts.map(o => (
+          <button key={o.label} onClick={() => copy(o.label, o.text)} disabled={o.disabled}
+            className={`w-full text-left p-3 rounded-lg border ${o.disabled ? "border-ink-800 light:border-slate-200 text-ink-600 cursor-not-allowed" : "border-ink-700 light:border-slate-200 hover:border-blue-500/50 hover:bg-ink-800/50 light:hover:bg-slate-50"} flex items-center justify-between`}>
+            <span className="text-sm">{o.label}</span>
+            {copied === o.label ? <span className="text-emerald-400 text-xs inline-flex items-center gap-1"><I.Check className="w-3 h-3"/>Copied</span> : <I.Copy className="w-4 h-4 text-ink-400" />}
+          </button>
+        ))}
+      </div>
+    </Modal>
+  );
+}
+
+function agentToMarkdown(item) {
+  let md = `# ${item.title}\n\n`;
+  if (item.description) md += `> ${item.description}\n\n`;
+  md += `**Folder:** ${item.folder}  \n**Platform:** ${PLATFORM_META[item.platform].label}  \n**Tags:** ${(item.tags||[]).map(t=>'#'+t).join(' ')}\n\n`;
+  md += `## System Prompt\n\n${item.systemPrompt || ""}\n\n`;
+  if (item.toolDefinitions) md += `## Tool Definitions\n\n\`\`\`json\n${item.toolDefinitions}\n\`\`\`\n\n`;
+  if ((item.workflowSteps||[]).length) {
+    md += `## Workflow Steps\n\n`;
+    item.workflowSteps.forEach((s,i) => md += `${i+1}. ${s.content}\n`);
+  }
+  return md;
+}
+
+/* ============================================================
+ *  IMPORT / EXPORT
+ * ============================================================ */
+function ImportExportPanel({ db, setDB, onClose }) {
+  const fileRef = useRef(null);
+  const [importPreview, setImportPreview] = useState(null);
+
+  function exportAll() {
+    downloadBlob(JSON.stringify(db, null, 2), `ai-library-${stamp()}.json`);
+  }
+  function exportType(type) {
+    const k = TYPE_META[type].key;
+    const payload = { version: db.version, [k]: db[k], folders: { [k]: db.folders[k] } };
+    downloadBlob(JSON.stringify(payload, null, 2), `ai-library-${k}-${stamp()}.json`);
+  }
+  function exportMarkdown() {
+    const lines = [];
+    for (const t of ["prompt","skill","agent"]) {
+      for (const i of itemsOf(db, t)) lines.push(itemToMarkdown(i), "\n---\n");
+    }
+    downloadBlob(lines.join("\n"), `ai-library-${stamp()}.md`, "text/markdown");
+  }
+
+  function onFile(e) {
+    const f = e.target.files?.[0]; if (!f) return;
+    const r = new FileReader();
+    r.onload = () => {
+      try {
+        const incoming = JSON.parse(r.result);
+        const conflicts = [];
+        const addCounts = { prompts:0, skills:0, agents:0 };
+        for (const k of ["prompts","skills","agents"]) {
+          if (!Array.isArray(incoming[k])) continue;
+          for (const item of incoming[k]) {
+            const existing = db[k].find(x => x.title === item.title);
+            if (existing) conflicts.push({ key:k, incoming:item, existing });
+            else addCounts[k]++;
+          }
+        }
+        setImportPreview({ incoming, conflicts, addCounts });
+      } catch (err) {
+        alert("Invalid JSON file: " + err.message);
+      }
+    };
+    r.readAsText(f);
+  }
+
+  function applyImport(overwrite) {
+    const { incoming, conflicts } = importPreview;
+    const next = structuredClone(db);
+    for (const k of ["prompts","skills","agents"]) {
+      if (!Array.isArray(incoming[k])) continue;
+      for (const item of incoming[k]) {
+        const idx = next[k].findIndex(x => x.title === item.title);
+        const cleaned = { ...item, id: item.id || uid(), createdAt: item.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString() };
+        if (idx >= 0) { if (overwrite) next[k][idx] = cleaned; }
+        else next[k].unshift(cleaned);
+        // ensure folder exists
+        if (cleaned.folder && !next.folders[k].includes(cleaned.folder)) next.folders[k].push(cleaned.folder);
+      }
+    }
+    if (incoming.folders) {
+      for (const k of ["prompts","skills","agents"]) {
+        if (Array.isArray(incoming.folders[k])) {
+          for (const f of incoming.folders[k]) if (!next.folders[k].includes(f)) next.folders[k].push(f);
+        }
+      }
+    }
+    setDB(next);
+    setImportPreview(null);
+    onClose();
+  }
+
+  return (
+    <Modal title="Import / Export" onClose={onClose} width="max-w-xl">
+      {!importPreview ? (
+        <div className="space-y-5">
+          <section>
+            <div className="text-xs uppercase tracking-wider text-ink-400 font-medium mb-2">Export</div>
+            <div className="grid grid-cols-2 gap-2">
+              <button onClick={exportAll} className="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm inline-flex items-center justify-center gap-2 col-span-2"><I.Download className="w-4 h-4"/> Export everything (JSON)</button>
+              <button onClick={() => exportType("prompt")} className="px-3 py-2 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">Prompts only</button>
+              <button onClick={() => exportType("skill")}  className="px-3 py-2 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">Skills only</button>
+              <button onClick={() => exportType("agent")}  className="px-3 py-2 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">Agents only</button>
+              <button onClick={exportMarkdown} className="px-3 py-2 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">All as Markdown</button>
+            </div>
+          </section>
+          <section>
+            <div className="text-xs uppercase tracking-wider text-ink-400 font-medium mb-2">Import</div>
+            <input ref={fileRef} type="file" accept=".json,.md" onChange={onFile} className="hidden" />
+            <button onClick={() => fileRef.current?.click()} className="w-full px-3 py-2 rounded-lg border-2 border-dashed border-ink-700 light:border-slate-300 hover:border-blue-500/50 text-sm inline-flex items-center justify-center gap-2">
+              <I.Upload className="w-4 h-4" /> Choose JSON file…
+            </button>
+            <p className="text-xs text-ink-500 mt-2">Items with the same title as existing ones will prompt you to overwrite or skip.</p>
+          </section>
+          <div className="text-xs text-ink-500 border-t border-ink-800 light:border-slate-200 pt-3">
+            Stored: {db.prompts.length} prompts · {db.skills.length} skills · {db.agents.length} agents
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="text-sm">
+            Ready to import: <span className="text-emerald-300">+{importPreview.addCounts.prompts}</span> prompts,
+            <span className="text-emerald-300"> +{importPreview.addCounts.skills}</span> skills,
+            <span className="text-emerald-300"> +{importPreview.addCounts.agents}</span> agents.
+          </div>
+          {importPreview.conflicts.length > 0 && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm">
+              <div className="font-medium text-amber-200 mb-1">{importPreview.conflicts.length} conflict(s):</div>
+              <ul className="text-amber-200/80 list-disc pl-5 max-h-32 overflow-y-auto">
+                {importPreview.conflicts.slice(0, 20).map((c,i) => <li key={i}>{c.incoming.title} <span className="text-ink-500">({c.key.replace(/s$/,"")})</span></li>)}
+                {importPreview.conflicts.length > 20 && <li>… and {importPreview.conflicts.length - 20} more</li>}
+              </ul>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button onClick={() => setImportPreview(null)} className="px-3 py-1.5 rounded-lg hover:bg-ink-800 light:hover:bg-slate-100">Cancel</button>
+            {importPreview.conflicts.length > 0 && (
+              <button onClick={() => applyImport(false)} className="px-3 py-1.5 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">Skip conflicts</button>
+            )}
+            <button onClick={() => applyImport(true)} className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm">
+              {importPreview.conflicts.length > 0 ? "Overwrite conflicts" : "Import"}
+            </button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/* ============================================================
+ *  CLOUD SYNC PANEL
+ * ============================================================ */
+function CloudSyncPanel({ syncCfg, setSyncCfg, syncStatus, setSyncStatus, onPull, onPush, onClose }) {
+  const [token, setToken] = useState(syncCfg.token || "");
+  const [gistId, setGistId] = useState(syncCfg.gistId || "");
+  const [showToken, setShowToken] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const connected = !!(syncCfg.token && syncCfg.gistId);
+
+  async function connect() {
+    if (!token.trim()) { alert("Paste a GitHub Personal Access Token."); return; }
+    setBusy(true);
+    try {
+      if (gistId.trim()) {
+        // Validate by reading
+        await gistRead(token.trim(), gistId.trim());
+        setSyncCfg({ ...syncCfg, token: token.trim(), gistId: gistId.trim(), lastSyncedAt: new Date().toISOString() });
+        setSyncStatus({ state:"ok", message:"Connected" });
+      } else {
+        const g = await gistCreate(token.trim());
+        setSyncCfg({ ...syncCfg, token: token.trim(), gistId: g.id, lastSyncedAt: new Date().toISOString() });
+        setGistId(g.id);
+        setSyncStatus({ state:"ok", message:"Sync gist created" });
+      }
+    } catch (err) {
+      setSyncStatus({ state:"error", message: err.message });
+      alert("Couldn't connect: " + err.message);
+    } finally { setBusy(false); }
+  }
+
+  function disconnect() {
+    if (!confirm("Disconnect cloud sync? Your local data stays; the cloud copy remains in your gist.")) return;
+    setSyncCfg({});
+    setToken(""); setGistId("");
+    setSyncStatus({ state:"unconfigured", message:"Not synced" });
+  }
+
+  const gistUrl = syncCfg.gistId ? `https://gist.github.com/${syncCfg.gistId}` : null;
+
+  return (
+    <Modal title="Cloud Sync" onClose={onClose} width="max-w-xl">
+      <div className="space-y-5">
+        <div className="rounded-xl border border-ink-700 light:border-slate-200 bg-ink-900/40 light:bg-slate-50 p-4 text-sm">
+          <div className="font-medium mb-1">How it works</div>
+          <p className="text-ink-400">Your library is mirrored to a single <strong>private GitHub Gist</strong>. Edits auto-sync after ~3s of inactivity. On other devices, paste the same token and Gist ID to connect them — they'll merge automatically (most-recently-edited wins per item).</p>
+        </div>
+
+        <div>
+          <div className="text-xs uppercase tracking-wider text-ink-400 font-medium mb-1.5">GitHub Personal Access Token</div>
+          <div className="relative">
+            <input
+              type={showToken ? "text" : "password"}
+              value={token} onChange={(e) => setToken(e.target.value)}
+              placeholder="github_pat_… or ghp_…"
+              className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg pl-3 pr-16 py-2 mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/50" />
+            <button onClick={() => setShowToken(s => !s)} className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-ink-400 hover:text-ink-200 px-2 py-1">{showToken ? "Hide" : "Show"}</button>
+          </div>
+          <div className="text-xs text-ink-500 mt-1.5">
+            Create at <a href="https://github.com/settings/tokens?type=beta" target="_blank" rel="noopener" className="underline hover:text-ink-300">github.com/settings/tokens</a> — needs the <span className="mono">gist</span> scope (Classic) or <span className="mono">Gists: Read & write</span> (Fine-grained). The token is stored only in this browser's localStorage.
+          </div>
+        </div>
+
+        <div>
+          <div className="text-xs uppercase tracking-wider text-ink-400 font-medium mb-1.5">Gist ID <span className="text-ink-500 normal-case tracking-normal text-[11px]">(leave blank to create new)</span></div>
+          <input
+            value={gistId} onChange={(e) => setGistId(e.target.value)}
+            placeholder="e.g. a1b2c3d4e5f6…"
+            className="w-full bg-ink-850 light:bg-white border border-ink-700 light:border-slate-200 rounded-lg px-3 py-2 mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/50" />
+          {gistUrl && <a href={gistUrl} target="_blank" rel="noopener" className="text-xs text-blue-400 hover:underline mt-1.5 inline-block">Open gist on GitHub →</a>}
+        </div>
+
+        {connected && (
+          <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-sm px-3 py-2">
+            ✓ Connected. {syncCfg.lastSyncedAt && <>Last sync {formatDate(syncCfg.lastSyncedAt)}.</>} {syncStatus.message && <span className="text-emerald-200/80">— {syncStatus.message}</span>}
+          </div>
+        )}
+        {syncStatus.state === "error" && (
+          <div className="rounded-lg bg-red-500/10 border border-red-500/30 text-red-200 text-sm px-3 py-2">{syncStatus.message}</div>
+        )}
+
+        <div className="flex flex-wrap gap-2 justify-end pt-2 border-t border-ink-800 light:border-slate-200">
+          {connected ? (
+            <>
+              <button onClick={disconnect} className="px-3 py-1.5 rounded-lg text-red-400 hover:bg-red-500/10 text-sm">Disconnect</button>
+              <div className="flex-1" />
+              <button onClick={onPull} disabled={busy} className="px-3 py-1.5 rounded-lg bg-ink-800 hover:bg-ink-700 light:bg-slate-100 light:hover:bg-slate-200 text-sm">Pull now</button>
+              <button onClick={onPush} disabled={busy} className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm">Push now</button>
+            </>
+          ) : (
+            <button onClick={connect} disabled={busy || !token.trim()} className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-medium">
+              {busy ? "Connecting…" : (gistId.trim() ? "Connect" : "Create sync gist")}
+            </button>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function itemToMarkdown(item) {
+  const fm = [
+    "---",
+    `title: ${JSON.stringify(item.title)}`,
+    `type: ${item.type}`,
+    `folder: ${JSON.stringify(item.folder)}`,
+    `platform: ${item.platform}`,
+    `tags: [${(item.tags||[]).map(t => JSON.stringify(t)).join(", ")}]`,
+    `favorite: ${!!item.favorite}`,
+    `createdAt: ${item.createdAt}`,
+    `updatedAt: ${item.updatedAt}`,
+    "---",
+    "",
+  ].join("\n");
+  if (item.type === "agent") return fm + agentToMarkdown(item);
+  return fm + `# ${item.title}\n\n${item.description ? "> " + item.description + "\n\n" : ""}${item.body || ""}\n`;
+}
+
+function stamp() {
+  const d = new Date();
+  return d.toISOString().slice(0,10) + "-" + d.toTimeString().slice(0,5).replace(":","");
+}
+
+/* ============================================================
+ *  CLIPBOARD
+ * ============================================================ */
+function copyToClipboard(text) {
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(fallback);
+  else fallback();
+  function fallback() {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch {}
+    document.body.removeChild(ta);
+  }
+}
+
+/* ============================================================
+ *  MOUNT
+ * ============================================================ */
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
